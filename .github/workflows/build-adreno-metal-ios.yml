@@ -1,0 +1,102 @@
+name: Build AdrenoMetal iOS 17 bundle
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 240
+    steps:
+      - name: Check out UniXNU
+        uses: actions/checkout@v4
+        with:
+          submodules: false
+
+      - name: Check out GPU build submodules
+        run: git submodule update --init --recursive drivers/AdrenoMetal drivers/Adreno740 kits/AdrenoPM4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install host tools
+        run: |
+          brew install glslang shaderc spirv-tools bison flex ninja llvm
+          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix flex)/bin" >> "$GITHUB_PATH"
+
+      - name: Install Rust 1.98.0 and iOS target
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.98.0 --target aarch64-apple-ios
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Prepare pinned Mesa and metal2vulkan
+        run: |
+          python3 - <<'PY'
+          import json, pathlib, subprocess
+          root = pathlib.Path('.').resolve()
+
+          def checkout(path, pin):
+              if not path.exists():
+                  path.mkdir(parents=True)
+                  subprocess.run(['git', 'init', '-q', str(path)], check=True)
+                  subprocess.run(['git', '-C', str(path), 'fetch', '--depth=1', pin.get('mirror', pin['repository']), pin['commit']], check=True)
+                  subprocess.run(['git', '-C', str(path), 'checkout', '--detach', 'FETCH_HEAD'], check=True)
+                  return True
+              return False
+
+          translator = json.loads((root / 'scripts/data/gpu-metal-vulkan-inputs.json').read_text())['translator']
+          checkout(root / '.cache/gpu-reference/metal2vulkan', translator)
+          pins = json.loads((root / 'scripts/data/adreno-compiler-inputs.json').read_text())
+          mesa = root / '.cache/mesa-work'
+          fresh = checkout(mesa, pins['mesa'])
+          if fresh:
+              for patch in pins['patches']:
+                  subprocess.run(['git', '-C', str(mesa), 'apply', str(root / patch)], check=True)
+          else:
+              subprocess.run(['git', '-C', str(mesa), 'rev-parse', 'HEAD'], check=True)
+          PY
+          python3 -m venv .cache/mesa-venv
+          .cache/mesa-venv/bin/python -m pip install --upgrade pip
+          .cache/mesa-venv/bin/python -m pip install -r scripts/requirements-adreno-compiler.txt
+
+      - name: Report toolchain
+        run: |
+          sw_vers
+          uname -m
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          python3 --version
+          "$HOME/.cargo/bin/cargo" +1.98.0 --version
+          command -v glslangValidator glslc spirv-val bison llvm-as
+
+      - name: Build Turnip for arm64 iOS 17
+        run: python3 scripts/build-turnip-darwin.py --target ios
+
+      - name: Build NativeAdrenoMetal bundle
+        run: python3 scripts/build-adreno-metal-plugin.py --target ios --no-replay --pagesize 4096
+
+      - name: Package artifact
+        run: |
+          mkdir -p dist
+          cp -R build/adreno-metal-plugin/NativeAdrenoMetal.bundle dist/
+          cp build/adreno-metal-plugin/trust.json dist/
+          for f in adrenoprobed org.blu-sharky.adrenoprobed.plist com.apple.iomfb_fdr_loader.plist com.apple.bluetoothd.plist; do
+            if [ -e "build/adreno-metal-plugin/$f" ]; then cp "build/adreno-metal-plugin/$f" dist/; fi
+          done
+          shasum -a 256 dist/NativeAdrenoMetal.bundle/NativeAdrenoMetal dist/NativeAdrenoMetal.bundle/libvulkan_freedreno.dylib dist/trust.json > dist/SHA256SUMS.txt
+          codesign --display --verbose=4 dist/NativeAdrenoMetal.bundle 2>&1 | tee dist/codesign-bundle.txt
+          codesign --display --verbose=4 dist/NativeAdrenoMetal.bundle/libvulkan_freedreno.dylib 2>&1 | tee dist/codesign-turnip.txt
+          tar -czf adreno-metal-ios17.tar.gz -C dist .
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: adreno-metal-ios17
+          path: adreno-metal-ios17.tar.gz
+          retention-days: 14
