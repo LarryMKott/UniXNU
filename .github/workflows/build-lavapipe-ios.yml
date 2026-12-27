@@ -1,0 +1,249 @@
+name: Build lavapipe iOS 17 (software Vulkan)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-lavapipe:
+    runs-on: macos-15
+    timeout-minutes: 360
+    env:
+      LLVM_TAG: llvmorg-23.1.4
+      MESA_REPO: https://github.com/intel-lgci-fdo-gitlab-mirror/mesa.mesa.git
+      MESA_COMMIT: 31ffcd5c6056fe6c07d7fca86ecef1ba7fc49183
+    steps:
+      - name: Environment
+        run: |
+          uname -a
+          sw_vers
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          df -h
+          sysctl -n hw.ncpu
+
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          brew install llvm@23 meson ninja pkg-config glslang python@3.13
+          export PATH="/opt/homebrew/opt/python@3.13/libexec/bin:/opt/homebrew/bin:$PATH"
+          echo "/opt/homebrew/opt/python@3.13/libexec/bin" >> "$GITHUB_PATH"
+          echo "/opt/homebrew/bin" >> "$GITHUB_PATH"
+          python3 --version
+          python3 -m pip install --break-system-packages mako
+          if ! brew install llvm@23; then brew install llvm; fi
+          LLVM_NATIVE="$(brew --prefix llvm@23 2>/dev/null || true)"
+          if [ ! -x "$LLVM_NATIVE/bin/llvm-tblgen" ]; then LLVM_NATIVE="$(brew --prefix llvm)"; fi
+          echo "LLVM_NATIVE=$LLVM_NATIVE" >> "$GITHUB_ENV"
+          "$LLVM_NATIVE/bin/llvm-tblgen" --version
+          brew --prefix meson
+          meson --version
+          command -v glslangValidator
+
+      - name: Fetch LLVM and Mesa sources
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/lavapipe"
+          cd "$RUNNER_TEMP/lavapipe"
+          curl -fL --retry 5 --retry-delay 5 -o llvm.tar.gz \
+            "https://github.com/llvm/llvm-project/archive/refs/tags/${LLVM_TAG}.tar.gz"
+          tar -xzf llvm.tar.gz
+          rm -f llvm.tar.gz
+          git init mesa-work
+          git -C mesa-work fetch --depth=1 "$MESA_REPO" "$MESA_COMMIT"
+          git -C mesa-work checkout --detach FETCH_HEAD
+          git -C mesa-work rev-parse HEAD
+          cat mesa-work/VERSION
+          grep -n "os_probe_jit_allowed" mesa-work/src/util/os_misc.c | head -3
+
+      - name: Build lavapipe for iOS arm64
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/lavapipe"
+          OUT="$PWD/out"
+          LLVM_SRC="$PWD/llvm-project-${LLVM_TAG}"
+          MESA_SRC="$PWD/mesa-work"
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          JOBS="$(sysctl -n hw.ncpu)"
+          mkdir -p "$OUT/bin"
+
+          cat > "$OUT/bin/clang-ios" <<'EOF'
+          #!/bin/sh
+          exec /usr/bin/xcrun --sdk iphoneos clang "$@"
+          EOF
+          cat > "$OUT/bin/clang++-ios" <<'EOF'
+          #!/bin/sh
+          exec /usr/bin/xcrun --sdk iphoneos clang++ "$@"
+          EOF
+          cat > "$OUT/bin/meson" <<'EOF'
+          #!/bin/zsh
+          exec /opt/homebrew/bin/meson "$@"
+          EOF
+          chmod +x "$OUT/bin/"*
+
+          python3 - "$LLVM_SRC" <<'EOF'
+          import sys
+          from pathlib import Path
+          root = Path(sys.argv[1])
+          p = root / 'llvm/cmake/modules/HandleLLVMOptions.cmake'
+          t = p.read_text()
+          old = 'CMAKE_SYSTEM_NAME MATCHES "Darwin|FreeBSD'
+          new = 'CMAKE_SYSTEM_NAME MATCHES "Darwin|iOS|FreeBSD'
+          if old in t:
+              p.write_text(t.replace(old, new))
+          p = root / 'llvm/cmake/modules/AddLLVM.cmake'
+          t = p.read_text()
+          old = 'if("${CMAKE_SYSTEM_NAME}" MATCHES "Darwin")'
+          new = 'if("${CMAKE_SYSTEM_NAME}" MATCHES "Darwin|iOS")'
+          if old in t:
+              p.write_text(t.replace(old, new))
+          EOF
+
+          LLVM_NATIVE="${LLVM_NATIVE:?}"
+          cmake -G Ninja -S "$LLVM_SRC/llvm" -B "$OUT/llvm-ios-build" \
+            -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT="$SDK" -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=17.0 -DCMAKE_BUILD_TYPE=Release \
+            -DLLVM_TARGETS_TO_BUILD=AArch64 -DLLVM_ENABLE_PROJECTS= \
+            -DLLVM_BUILD_LLVM_DYLIB=OFF -DLLVM_LINK_LLVM_DYLIB=OFF \
+            -DLLVM_ENABLE_RTTI=OFF -DLLVM_ENABLE_EH=OFF -DLLVM_ENABLE_THREADS=ON \
+            -DLLVM_INCLUDE_TESTS=OFF -DLLVM_INCLUDE_EXAMPLES=OFF -DLLVM_INCLUDE_BENCHMARKS=OFF \
+            -DLLVM_INCLUDE_DOCS=OFF -DLLVM_BUILD_TOOLS=OFF -DLLVM_BUILD_UTILS=OFF \
+            -DLLVM_BUILD_EXAMPLES=OFF -DLLVM_BUILD_TESTS=OFF -DLLVM_ENABLE_TERMINFO=OFF \
+            -DLLVM_ENABLE_ZLIB=OFF -DLLVM_ENABLE_ZSTD=OFF -DLLVM_ENABLE_LIBXML2=OFF \
+            -DLLVM_ENABLE_BINDINGS=OFF -DLLVM_ENABLE_ASSERTIONS=OFF -DLLVM_ENABLE_PIC=ON \
+            -DLLVM_TABLEGEN="$LLVM_NATIVE/bin/llvm-tblgen" \
+            -DLLVM_NATIVE_TOOL_DIR="$LLVM_NATIVE/bin"
+          ninja -C "$OUT/llvm-ios-build" -j"$JOBS"
+          cmake --install "$OUT/llvm-ios-build" --prefix "$OUT/llvm-ios"
+          ( cd "$OUT/llvm-ios/lib" && /usr/bin/libtool -static -o libLLVMAll.a $(ls *.a | grep -v '^libLLVMAll.a$') )
+          printf '%s\n' all-targets aarch64 asmparser bitreader bitstreamreader bitwriter core coroutines \
+            debuginfodwarf demangle engine executionengine instcombine interpreter irreader ipo linker lto \
+            mcdisassembler mcjit native objcopy option orcjit remarks scalaropts support tablegen target \
+            transformutils windowsdriver > "$OUT/llvm-ios/lib/components.txt"
+
+          cat > "$OUT/bin/llvm-config-ios" <<'EOF'
+          #!/bin/sh
+          prefix=${LLVM_IOS_PREFIX:?}
+          case "$1" in
+            --version) echo 23.1.4 ;;
+            --prefix) echo "$prefix" ;;
+            --includedir) echo "$prefix/include" ;;
+            --libdir) echo "$prefix/lib" ;;
+            --cflags) echo "-I$prefix/include" ;;
+            --libs) echo "-L$prefix/lib -lLLVMAll" ;;
+            --system-libs) echo "" ;;
+            --has-rtti) echo "NO" ;;
+            --shared-mode) echo "static" ;;
+            --link-shared) exit 1 ;;
+            --link-static) echo "OK" ;;
+            --targets-built) echo "AArch64" ;;
+            --host-target) echo "arm64-apple-ios17.0" ;;
+            --components) cat "$prefix/lib/components.txt" ;;
+            --libs-only-l) echo "-lLLVMAll" ;;
+            --libs-only-L) echo "-L$prefix/lib" ;;
+            --includedir) echo "$prefix/include" ;;
+            *) echo "llvm-config-ios: unsupported query: $*" >&2; exit 1 ;;
+          esac
+          EOF
+          chmod +x "$OUT/bin/llvm-config-ios"
+
+          python3 - "$MESA_SRC" <<'EOF'
+          import re
+          import sys
+          from pathlib import Path
+          root = Path(sys.argv[1])
+          entry = root / 'src/gallium/targets/lavapipe/clover_loader_entry.c'
+          entry.write_text('''\
+          #include <stddef.h>
+          typedef void (*PFN_vkVoidFunction)(void);
+          extern PFN_vkVoidFunction vk_icdGetInstanceProcAddr(void *instance, const char *pName);
+          PFN_vkVoidFunction vkGetInstanceProcAddr(void *instance, const char *pName);
+          __attribute__((visibility("default")))
+          PFN_vkVoidFunction vkGetInstanceProcAddr(void *instance, const char *pName)
+          {
+              return vk_icdGetInstanceProcAddr(instance, pName);
+          }
+          ''')
+          p = root / 'src/gallium/targets/lavapipe/meson.build'
+          t = p.read_text()
+          if 'clover_loader_entry.c' not in t:
+              t2, n = re.subn(r"(['\"])lavapipe_target\.c\1",
+                              "['lavapipe_target.c', 'clover_loader_entry.c']", t, count=1)
+              if n != 1:
+                  raise SystemExit('could not find lavapipe_target.c in meson.build')
+              p.write_text(t2)
+          p = root / 'src/util/os_misc.c'
+          t = p.read_text()
+          if 'mprotect(addr, page_size, PROT_READ | PROT_EXEC)' not in t:
+              old = '''   void *addr = mmap(NULL, page_size, PROT_READ | PROT_WRITE | PROT_EXEC,
+                            MAP_ANONYMOUS | MAP_PRIVATE | MAP_JIT, -1, 0);
+             if (addr == MAP_FAILED)
+                return;
+
+             munmap(addr, page_size);'''
+              # Indentation-insensitive regex instead of exact whitespace.
+              pat = re.compile(
+                  r"(void \*addr = mmap\(NULL, page_size, PROT_READ \| PROT_WRITE \| PROT_EXEC,\s*\n\s*MAP_ANONYMOUS \| MAP_PRIVATE \| MAP_JIT, -1, 0\);\s*\n\s*if \(addr == MAP_FAILED\)\s*\n\s*return;\s*\n\s*\n)(\s*munmap\(addr, page_size\);))")
+              new = r'''\1      if (mprotect(addr, page_size, PROT_READ | PROT_EXEC) != 0) {
+                    munmap(addr, page_size);
+                    return;
+                 }
+                 \2'''
+              t2, n = pat.subn(new, t, count=1)
+              if n != 1:
+                  raise SystemExit('could not patch os_probe_jit_allowed for W^X')
+              p.write_text(t2)
+          EOF
+
+          cat > "$OUT/mesa-ios.ini" <<EOF
+          [binaries]
+          c = '$OUT/bin/clang-ios'
+          cpp = '$OUT/bin/clang++-ios'
+          objc = '$OUT/bin/clang-ios'
+          objcpp = '$OUT/bin/clang++-ios'
+          ar = '/usr/bin/ar'
+          strip = '/usr/bin/strip'
+          pkg-config = '/opt/homebrew/bin/pkg-config'
+          llvm-config = '$OUT/bin/llvm-config-ios'
+          [properties]
+          needs_exe_wrapper = true
+          [host_machine]
+          system = 'darwin'
+          cpu_family = 'aarch64'
+          cpu = 'arm64'
+          endian = 'little'
+          [built-in options]
+          c_args = ['-target', 'arm64-apple-ios17.0', '-isysroot', '$SDK', '-miphoneos-version-min=17.0']
+          cpp_args = ['-target', 'arm64-apple-ios17.0', '-isysroot', '$SDK', '-miphoneos-version-min=17.0']
+          c_link_args = ['-target', 'arm64-apple-ios17.0', '-isysroot', '$SDK', '-miphoneos-version-min=17.0']
+          cpp_link_args = ['-target', 'arm64-apple-ios17.0', '-isysroot', '$SDK', '-miphoneos-version-min=17.0']
+          EOF
+
+          LLVM_IOS_PREFIX="$OUT/llvm-ios" PATH="$OUT/bin:/opt/homebrew/bin:$PATH" \
+          LLVM_CONFIG="$OUT/bin/llvm-config-ios" \
+          meson setup "$OUT/mesa-ios-build" "$MESA_SRC" --cross-file "$OUT/mesa-ios.ini" \
+            --prefix "$OUT/lavapipe-ios" -Dvulkan-drivers=swrast -Dgallium-drivers=llvmpipe \
+            -Dplatforms= -Dglx=disabled -Dopengl=false -Dgles1=disabled -Dgles2=disabled \
+            -Degl=disabled -Dbuild-tests=false -Dllvm=enabled -Dvideo-codecs= \
+            -Dshared-llvm=disabled -Dcpp_rtti=false
+          sed -i '' "s#/opt/homebrew/bin/meson#$OUT/bin/meson#g" "$OUT/mesa-ios-build/build.ninja"
+          ninja -C "$OUT/mesa-ios-build" -j"$JOBS" src/gallium/targets/lavapipe/libvulkan_lvp.dylib
+
+          mkdir -p "$OUT/dist"
+          cp "$OUT/mesa-ios-build/src/gallium/targets/lavapipe/libvulkan_lvp.dylib" \
+             "$OUT/dist/libvulkan_freedreno.dylib"
+          strip -x "$OUT/dist/libvulkan_freedreno.dylib"
+          codesign --force --sign - --pagesize 4096 --identifier org.unixnu.clover.lavapipe \
+            "$OUT/dist/libvulkan_freedreno.dylib"
+          codesign --verify --strict "$OUT/dist/libvulkan_freedreno.dylib"
+          file "$OUT/dist/libvulkan_freedreno.dylib"
+          otool -L "$OUT/dist/libvulkan_freedreno.dylib"
+          shasum -a 256 "$OUT/dist/libvulkan_freedreno.dylib" | tee "$OUT/dist/SHA256SUMS.txt"
+          nm -gU "$OUT/dist/libvulkan_freedreno.dylib" | grep -E 'vkGetInstanceProcAddr|vk_icdGetInstanceProcAddr' | head -5
+          tar -czf "$RUNNER_TEMP/lavapipe-ios17.tar.gz" -C "$OUT/dist" .
+
+      - name: Upload lavapipe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lavapipe-ios17
+          path: ${{ runner.temp }}/lavapipe-ios17.tar.gz
+          retention-days: 14
