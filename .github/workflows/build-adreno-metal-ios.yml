@@ -17,7 +17,7 @@ jobs:
           submodules: false
 
       - name: Check out GPU build submodules
-        run: git submodule update --init --recursive drivers/AdrenoMetal drivers/Adreno740 kits/AdrenoPM4
+        run: git submodule update --init --recursive drivers/AdrenoMetal drivers/Adreno740 kits/AdrenoPM4 drivers/GopFramebuffer
 
       - name: Set up Python
         uses: actions/setup-python@v5
